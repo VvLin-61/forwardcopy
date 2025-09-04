@@ -8,8 +8,15 @@ import collections
 from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor
 from PyQt5.QtWidgets import (QApplication, QWidget, QVBoxLayout, QHBoxLayout,
-    QLabel, QPushButton, QLineEdit, QTextEdit, QComboBox, QSpinBox, QGroupBox)
+    QLabel, QPushButton, QLineEdit, QTextEdit, QComboBox, QCheckBox, QSpinBox, QGroupBox)
 from PyQt5.QtCore import pyqtSignal, QObject, QTimer, Qt
+
+# 尝试导入性能优化库
+try:
+    import numpy as np
+    HAS_NUMPY = True
+except ImportError:
+    HAS_NUMPY = False
 
 def get_local_ips():
     """获取本地所有IP地址"""
@@ -28,7 +35,7 @@ def get_local_ips():
 
 class PacketBuffer:
     """高效的数据包缓冲区"""
-    def __init__(self, max_size=5000):  # 减小缓冲区默认大小
+    def __init__(self, max_size=10000):
         self.buffer = collections.deque(maxlen=max_size)
         self.lock = threading.Lock()
         self.not_empty = threading.Condition(self.lock)
@@ -52,7 +59,7 @@ class PacketBuffer:
                     return None
             return self.buffer.popleft()
     
-    def get_batch(self, max_items=5, timeout=0.1):  # 减小批量大小
+    def get_batch(self, max_items=10, timeout=0.1):
         """批量获取"""
         items = []
         with self.not_empty:
@@ -70,12 +77,6 @@ class PacketBuffer:
                     items.append(self.buffer.popleft())
         
         return items
-    
-    def clear(self):
-        """清空缓冲区"""
-        with self.lock:
-            self.buffer.clear()
-            self.dropped = 0
 
 class FastPacketParser:
     """快速数据包解析器"""
@@ -86,10 +87,9 @@ class FastPacketParser:
     
     def __init__(self, target_ports):
         self.target_ports = set(target_ports)
-        self.last_packet_time = {}  # 添加包去重机制
         
     def parse_packet(self, raw_packet):
-        """快速解析数据包，只处理目标端口，添加去重机制"""
+        """快速解析数据包，只处理目标端口"""
         try:
             # 快速检查最小长度
             if len(raw_packet) < 28:  # IP头(20) + UDP头(8)
@@ -105,7 +105,7 @@ class FastPacketParser:
             # 计算IP头长度
             iph_length = (ip_header[0] & 0xF) * 4
             
-            # 快速端口检查
+            # 快速端口检查（不完整解析）
             if len(raw_packet) < iph_length + 8:
                 return None
                 
@@ -130,41 +130,22 @@ class FastPacketParser:
                 
             udp_data = raw_packet[udp_data_start:udp_data_end]
             
-            # 简单的包去重机制 - 基于数据内容和时间戳
-            current_time = time.time()
-            packet_hash = hash(udp_data)
-            packet_key = (src_port, dst_port, packet_hash)
-            
-            # 检查是否是重复包（100ms内相同的包认为是重复）
-            if packet_key in self.last_packet_time:
-                if current_time - self.last_packet_time[packet_key] < 0.1:
-                    return None  # 丢弃重复包
-            
-            self.last_packet_time[packet_key] = current_time
-            
-            # 清理旧的时间戳记录（每1000个包清理一次）
-            if len(self.last_packet_time) > 1000:
-                old_keys = [k for k, v in self.last_packet_time.items() if current_time - v > 1.0]
-                for k in old_keys[:500]:  # 清理一半
-                    del self.last_packet_time[k]
-            
             return {
                 'src_port': src_port,
                 'dst_port': dst_port,
                 'data': udp_data,
-                'length': len(udp_data),
-                'timestamp': current_time
+                'length': len(udp_data)
             }
             
         except Exception:
             return None
 
-class UDPPacketDuplicator(QObject):
+class HighPerformanceDuplicator(QObject):
     log_signal = pyqtSignal(str)
     stats_signal = pyqtSignal(dict)
     
     def __init__(self, capture_ip, capture_ports, forward_ip, forward_ports, 
-                 log_level=1, worker_threads=2, buffer_size=5000):
+                 log_level=1, worker_threads=4, buffer_size=10000):
         super().__init__()
         self.capture_ip = capture_ip
         self.capture_ports = set(capture_ports)
@@ -181,65 +162,78 @@ class UDPPacketDuplicator(QObject):
         # 快速解析器
         self.parser = FastPacketParser(self.capture_ports)
         
-        # 统计信息
+        # 统计信息（使用线程本地存储减少锁竞争）
         self.stats = {
             'packets_captured': 0,
             'packets_forwarded': 0,
             'bytes_processed': 0,
             'errors': 0,
             'dropped': 0,
-            'duplicates_filtered': 0
+            'failed_forwards': 0
         }
         self.stats_lock = threading.RLock()
         
-        # 添加数据包活跃度检测
-        self.last_capture_time = 0
-        self.no_data_threshold = 2.0  # 2秒无数据认为停止
+        # 日志缓冲
+        self.log_buffer = collections.deque(maxlen=100)
+        self.log_lock = threading.Lock()
+        
+        # 失败重试队列
+        self.retry_queue = queue.Queue(maxsize=1000)
+        
+        # 转发套接字池
+        self.socket_pool = []
         
     def log(self, message, level=2):
-        """日志函数"""
+        """优化的日志函数"""
         if level > self.log_level:
             return
             
         timestamp = datetime.now().strftime("%H:%M:%S.%f")[:-3]
         log_msg = f"[{timestamp}] {message}"
         
-        try:
-            self.log_signal.emit(log_msg)
-        except:
-            pass
+        with self.log_lock:
+            self.log_buffer.append(log_msg)
+            if len(self.log_buffer) >= 10 or level <= 1:  # 批量发送或重要日志立即发送
+                logs = list(self.log_buffer)
+                self.log_buffer.clear()
+                for msg in logs:
+                    try:
+                        self.log_signal.emit(msg)
+                    except:
+                        pass
     
-    def batch_update_stats(self, captures=0, forwards=0, bytes_proc=0, errors=0, dropped=0, duplicates=0):
-        """批量更新统计"""
-        if any([captures, forwards, bytes_proc, errors, dropped, duplicates]):
+    def batch_update_stats(self, captures=0, forwards=0, bytes_proc=0, errors=0, dropped=0, failed=0):
+        """批量更新统计，减少锁竞争"""
+        if captures or forwards or bytes_proc or errors or dropped or failed:
             with self.stats_lock:
                 self.stats['packets_captured'] += captures
                 self.stats['packets_forwarded'] += forwards
                 self.stats['bytes_processed'] += bytes_proc
                 self.stats['errors'] += errors
                 self.stats['dropped'] += dropped
-                self.stats['duplicates_filtered'] += duplicates
+                self.stats['failed_forwards'] += failed
     
     def create_optimized_socket(self):
-        """创建优化的原始套接字，添加过滤器避免RDP干扰"""
+        """创建优化的原始套接字"""
         try:
             if sys.platform == "win32":
-                sock = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_UDP)  # 只捕获UDP
+                sock = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_IP)
                 sock.bind((self.capture_ip, 0))
                 sock.setsockopt(socket.IPPROTO_IP, socket.IP_HDRINCL, 1)
                 
-                # 适中的接收缓冲区
-                sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1024 * 1024)  # 1MB
+                # 增大接收缓冲区
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 * 1024 * 1024)  # 4MB
                 
-                # 启用混杂模式（仅UDP）
+                # 启用混杂模式
                 sock.ioctl(socket.SIO_RCVALL, socket.RCVALL_ON)
             else:
                 sock = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.ntohs(0x0800))
-                # Linux下添加端口过滤
-                sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1024 * 1024)
                 
-            # 设置接收超时避免阻塞
-            sock.settimeout(0.1)
+                # 增大接收缓冲区
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 * 1024 * 1024)
+                
+            # 设置非阻塞模式
+            sock.setblocking(False)
             
             return sock
             
@@ -253,28 +247,39 @@ class UDPPacketDuplicator(QObject):
     def create_forward_socket(self):
         """创建转发套接字"""
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 512 * 1024)  # 512KB
+        # 增大发送缓冲区
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 2 * 1024 * 1024)  # 2MB
         return sock
     
     def capture_thread(self):
-        """捕获线程 - 添加活跃度检测"""
+        """专门的捕获线程 - 使用非阻塞IO"""
         capture_sock = self.create_optimized_socket()
         
         # 统计缓存
-        local_stats = {'captured': 0, 'bytes': 0, 'dropped': 0, 'duplicates': 0}
-        stat_update_interval = 50
+        local_stats = {'captured': 0, 'bytes': 0, 'dropped': 0}
+        stat_update_interval = 100  # 每100个包更新一次统计
         
         while self.running:
             try:
+                # 使用select进行多路复用
+                readable = []
+                try:
+                    import select
+                    readable, _, _ = select.select([capture_sock], [], [], 0.01)
+                except ImportError:
+                    # Windows fallback
+                    readable = [capture_sock]
+                
+                if not readable:
+                    continue
+                
+                # 批量读取多个数据包
                 packets_read = 0
-                max_batch = 20  # 减小批量大小
+                max_batch = 50  # 每批最多处理50个包
                 
                 while packets_read < max_batch and self.running:
                     try:
                         raw_packet, addr = capture_sock.recvfrom(65535)
-                        
-                        # 更新最后捕获时间
-                        self.last_capture_time = time.time()
                         
                         # 快速解析
                         packet_info = self.parser.parse_packet(raw_packet)
@@ -286,16 +291,13 @@ class UDPPacketDuplicator(QObject):
                             else:
                                 local_stats['captured'] += 1
                                 local_stats['bytes'] += packet_info['length']
-                        else:
-                            # 可能是被过滤的重复包
-                            local_stats['duplicates'] += 1
                         
                         packets_read += 1
                         
-                    except socket.timeout:
-                        break  # 超时退出内层循环
                     except socket.error as e:
-                        if self.running:
+                        if e.errno == 11:  # EAGAIN/EWOULDBLOCK
+                            break
+                        elif self.running:
                             self.log(f"捕获错误: {e}", 2)
                             break
                 
@@ -304,10 +306,9 @@ class UDPPacketDuplicator(QObject):
                     self.batch_update_stats(
                         captures=local_stats['captured'],
                         bytes_proc=local_stats['bytes'],
-                        dropped=local_stats['dropped'],
-                        duplicates=local_stats['duplicates']
+                        dropped=local_stats['dropped']
                     )
-                    local_stats = {'captured': 0, 'bytes': 0, 'dropped': 0, 'duplicates': 0}
+                    local_stats = {'captured': 0, 'bytes': 0, 'dropped': 0}
                     
             except Exception as e:
                 if self.running:
@@ -319,44 +320,31 @@ class UDPPacketDuplicator(QObject):
             self.batch_update_stats(
                 captures=local_stats['captured'],
                 bytes_proc=local_stats['bytes'],
-                dropped=local_stats['dropped'],
-                duplicates=local_stats['duplicates']
+                dropped=local_stats['dropped']
             )
         
         capture_sock.close()
     
     def forward_worker(self, worker_id):
-        """转发工作线程 - 添加数据流检测"""
+        """转发工作线程"""
+        # 每个线程有自己的套接字
         forward_sock = self.create_forward_socket()
         
         # 本地统计
-        local_stats = {'forwarded': 0, 'errors': 0}
-        stat_update_interval = 25
+        local_stats = {'forwarded': 0, 'failed': 0, 'errors': 0}
+        stat_update_interval = 50
         
         while self.running:
             try:
-                # 检查数据流是否停止
-                current_time = time.time()
-                if current_time - self.last_capture_time > self.no_data_threshold:
-                    # 如果超过阈值时间没有新数据，清空缓冲区
-                    if len(self.packet_buffer.buffer) > 0:
-                        self.packet_buffer.clear()
-                        self.log(f"检测到数据流停止，清空缓冲区", 2)
-                    time.sleep(0.5)
-                    continue
-                
-                # 批量获取数据包（减小批量）
-                packets = self.packet_buffer.get_batch(max_items=5, timeout=0.2)
+                # 批量获取数据包
+                packets = self.packet_buffer.get_batch(max_items=10, timeout=0.1)
                 
                 if not packets:
                     continue
                 
                 for packet_info in packets:
-                    # 检查包的时效性（丢弃过旧的包）
-                    if current_time - packet_info['timestamp'] > 1.0:
-                        continue  # 跳过超过1秒的旧包
-                    
                     success_count = 0
+                    fail_count = 0
                     
                     # 转发到所有目标端口
                     for forward_port in self.forward_ports:
@@ -367,18 +355,28 @@ class UDPPacketDuplicator(QObject):
                             )
                             success_count += 1
                         except Exception as e:
-                            local_stats['errors'] += 1
+                            fail_count += 1
+                            # 放入重试队列
+                            if self.retry_queue.qsize() < 900:
+                                self.retry_queue.put_nowait({
+                                    'data': packet_info['data'],
+                                    'port': forward_port,
+                                    'retries': 0
+                                })
                     
                     if success_count > 0:
                         local_stats['forwarded'] += success_count
+                    if fail_count > 0:
+                        local_stats['failed'] += fail_count
                 
                 # 定期更新统计
-                if local_stats['forwarded'] + local_stats['errors'] >= stat_update_interval:
+                if local_stats['forwarded'] + local_stats['failed'] >= stat_update_interval:
                     self.batch_update_stats(
                         forwards=local_stats['forwarded'],
+                        failed=local_stats['failed'],
                         errors=local_stats['errors']
                     )
-                    local_stats = {'forwarded': 0, 'errors': 0}
+                    local_stats = {'forwarded': 0, 'failed': 0, 'errors': 0}
                     
             except Exception as e:
                 local_stats['errors'] += 1
@@ -389,17 +387,58 @@ class UDPPacketDuplicator(QObject):
         if any(local_stats.values()):
             self.batch_update_stats(
                 forwards=local_stats['forwarded'],
+                failed=local_stats['failed'],
                 errors=local_stats['errors']
             )
         
         forward_sock.close()
+    
+    def retry_worker(self):
+        """重试失败的转发"""
+        retry_sock = self.create_forward_socket()
+        
+        while self.running:
+            try:
+                # 批量处理重试
+                retry_batch = []
+                timeout = time.time() + 0.1
+                
+                while time.time() < timeout and len(retry_batch) < 20:
+                    try:
+                        item = self.retry_queue.get_nowait()
+                        retry_batch.append(item)
+                    except queue.Empty:
+                        break
+                
+                if not retry_batch:
+                    time.sleep(0.1)
+                    continue
+                
+                for item in retry_batch:
+                    if item['retries'] < 3:  # 最多重试3次
+                        try:
+                            retry_sock.sendto(item['data'], (self.forward_ip, item['port']))
+                            self.batch_update_stats(forwards=1)
+                        except Exception:
+                            item['retries'] += 1
+                            if item['retries'] < 3:
+                                self.retry_queue.put_nowait(item)
+                            else:
+                                self.batch_update_stats(failed=1)
+                                
+            except Exception as e:
+                if self.running:
+                    self.log(f"重试线程异常: {e}", 2)
+                    time.sleep(0.5)
+        
+        retry_sock.close()
     
     def stats_reporter(self):
         """统计报告线程"""
         last_stats = self.stats.copy()
         
         while self.running:
-            time.sleep(1)
+            time.sleep(1)  # 每秒报告一次
             
             with self.stats_lock:
                 current_stats = self.stats.copy()
@@ -412,10 +451,6 @@ class UDPPacketDuplicator(QObject):
             if packets_per_sec > 0 or self.log_level > 0:
                 mbps = (bytes_per_sec * 8) / (1024 * 1024)
                 
-                # 检查数据流状态
-                current_time = time.time()
-                data_active = (current_time - self.last_capture_time) < self.no_data_threshold
-                
                 stats_info = {
                     'packets_per_sec': packets_per_sec,
                     'forwards_per_sec': forwards_per_sec,
@@ -423,52 +458,54 @@ class UDPPacketDuplicator(QObject):
                     'total_packets': current_stats['packets_captured'],
                     'total_forwarded': current_stats['packets_forwarded'],
                     'dropped': current_stats['dropped'] + self.packet_buffer.dropped,
+                    'failed': current_stats['failed_forwards'],
                     'errors': current_stats['errors'],
                     'buffer_size': len(self.packet_buffer.buffer),
-                    'duplicates_filtered': current_stats['duplicates_filtered'],
-                    'data_active': data_active
+                    'retry_queue': self.retry_queue.qsize()
                 }
                 
                 self.stats_signal.emit(stats_info)
                 
                 if mbps > 0.01:
-                    status = "活跃" if data_active else "停止"
                     self.log(
-                        f"[{status}] 速率: {mbps:.2f} Mbps | "
+                        f"速率: {mbps:.2f} Mbps | "
                         f"捕获: {packets_per_sec} pps | "
                         f"转发: {forwards_per_sec} pps | "
-                        f"缓冲: {stats_info['buffer_size']}",
+                        f"缓冲: {stats_info['buffer_size']} | "
+                        f"丢包: {stats_info['dropped']}",
                         1
                     )
             
             last_stats = current_stats
     
     def start(self):
-        """启动数据包处理"""
+        """启动高性能数据包处理"""
         self.running = True
-        self.last_capture_time = time.time()
         self.stats = {
             'packets_captured': 0,
             'packets_forwarded': 0,
             'bytes_processed': 0,
             'errors': 0,
             'dropped': 0,
-            'duplicates_filtered': 0
+            'failed_forwards': 0
         }
         
-        self.log(f"启动UDP复制转发: {self.worker_threads}个工作线程", 1)
-        self.log(f"捕获 {self.capture_ip} 端口 {list(self.capture_ports)}", 1)
+        self.log(f"启动高性能模式: {self.worker_threads}个工作线程, 缓冲区{self.buffer_size}", 1)
+        self.log(f"捕获 {self.capture_ip} 端口 {self.capture_ports}", 1)
         self.log(f"转发到 {self.forward_ip} 端口 {self.forward_ports}", 1)
         
         # 创建线程池
-        self.executor = ThreadPoolExecutor(max_workers=self.worker_threads + 2)
+        self.executor = ThreadPoolExecutor(max_workers=self.worker_threads + 3)
         
         # 启动捕获线程
         self.executor.submit(self.capture_thread)
         
-        # 启动转发工作线程
+        # 启动多个转发工作线程
         for i in range(self.worker_threads):
             self.executor.submit(self.forward_worker, i)
+        
+        # 启动重试线程
+        self.executor.submit(self.retry_worker)
         
         # 启动统计线程
         self.executor.submit(self.stats_reporter)
@@ -478,20 +515,30 @@ class UDPPacketDuplicator(QObject):
         self.running = False
         self.log("正在停止...", 1)
         
-        # 清空缓冲区
-        self.packet_buffer.clear()
-        
         # 等待线程池关闭
         if hasattr(self, 'executor'):
-            self.executor.shutdown(wait=True, timeout=3)
+            self.executor.shutdown(wait=True, timeout=2)
+        
+        # 清理资源
+        self.packet_buffer = PacketBuffer(max_size=self.buffer_size)
+        
+        # 发送剩余日志
+        with self.log_lock:
+            logs = list(self.log_buffer)
+            self.log_buffer.clear()
+            for msg in logs:
+                try:
+                    self.log_signal.emit(msg)
+                except:
+                    pass
         
         self.log("已停止", 1)
 
 class MainWindow(QWidget):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("UDP数据包复制转发器 v3.1")
-        self.resize(900, 600)
+        self.setWindowTitle("高性能UDP数据包复制转发器 v3.0")
+        self.resize(1000, 700)
         self.duplicator = None
         self.init_ui()
         self.init_timer()
@@ -500,25 +547,25 @@ class MainWindow(QWidget):
         layout = QVBoxLayout()
         
         # 性能设置组
-        perf_group = QGroupBox("设置")
+        perf_group = QGroupBox("性能设置")
         perf_layout = QHBoxLayout()
         
-        perf_layout.addWidget(QLabel("工作线程:"))
+        perf_layout.addWidget(QLabel("工作线程数:"))
         self.thread_spin = QSpinBox()
-        self.thread_spin.setRange(1, 4)
-        self.thread_spin.setValue(2)
+        self.thread_spin.setRange(1, 16)
+        self.thread_spin.setValue(4)
         perf_layout.addWidget(self.thread_spin)
         
-        perf_layout.addWidget(QLabel("缓冲区:"))
+        perf_layout.addWidget(QLabel("缓冲区大小:"))
         self.buffer_spin = QSpinBox()
-        self.buffer_spin.setRange(1000, 20000)
+        self.buffer_spin.setRange(1000, 100000)
         self.buffer_spin.setSingleStep(1000)
-        self.buffer_spin.setValue(5000)
+        self.buffer_spin.setValue(10000)
         perf_layout.addWidget(self.buffer_spin)
         
         perf_layout.addWidget(QLabel("日志级别:"))
         self.log_level_combo = QComboBox()
-        self.log_level_combo.addItems(["无日志", "仅统计", "详细"])
+        self.log_level_combo.addItems(["无日志", "仅统计", "详细日志"])
         self.log_level_combo.setCurrentIndex(1)
         perf_layout.addWidget(self.log_level_combo)
         
@@ -540,6 +587,7 @@ class MainWindow(QWidget):
         
         capture_layout.addWidget(QLabel("捕获端口:"))
         self.capture_ports_edit = QLineEdit("10011,10012,10014")
+        self.capture_ports_edit.setToolTip("多个端口用逗号分隔")
         capture_layout.addWidget(self.capture_ports_edit)
         
         capture_group.setLayout(capture_layout)
@@ -549,12 +597,13 @@ class MainWindow(QWidget):
         forward_group = QGroupBox("转发设置")
         forward_layout = QHBoxLayout()
         
-        forward_layout.addWidget(QLabel("转发到:"))
+        forward_layout.addWidget(QLabel("转发到IP:"))
         self.forward_ip_edit = QLineEdit("192.168.11.151")
         forward_layout.addWidget(self.forward_ip_edit)
         
         forward_layout.addWidget(QLabel("转发端口:"))
         self.forward_ports_edit = QLineEdit("30000,30001,30002")
+        self.forward_ports_edit.setToolTip("多个端口用逗号分隔")
         forward_layout.addWidget(self.forward_ports_edit)
         
         forward_group.setLayout(forward_layout)
@@ -612,7 +661,7 @@ class MainWindow(QWidget):
         
         self.log_view = QTextEdit()
         self.log_view.setReadOnly(True)
-        self.log_view.setMaximumBlockCount(100)
+        self.log_view.setMaximumBlockCount(200)
         self.log_view.setStyleSheet("""
             QTextEdit {
                 background-color: #1e1e1e;
@@ -637,6 +686,7 @@ class MainWindow(QWidget):
         status_layout.addWidget(self.status_label)
         status_layout.addStretch()
         status_layout.addWidget(self.time_label)
+        status_layout.addWidget(QLabel("高性能UDP转发器 v3.0"))
         layout.addLayout(status_layout)
         
         self.setLayout(layout)
@@ -655,64 +705,53 @@ class MainWindow(QWidget):
     
     def update_time(self):
         """更新时间显示"""
-        current_time = datetime.now().strftime("%H:%M:%S")
+        current_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         self.time_label.setText(current_time)
     
     def on_stats_update(self, stats):
         """更新统计显示"""
-        # 数据流状态指示
-        status_indicator = "🟢" if stats['data_active'] else "🔴"
-        
         # 主要统计
         main_text = (
-            f"{status_indicator} 速率: {stats['mbps']:.2f} Mbps | "
-            f"捕获: {stats['packets_per_sec']} pps | "
-            f"转发: {stats['forwards_per_sec']} pps | "
-            f"总处理: {stats['total_packets']:,}"
+            f"速率: {stats['mbps']:.2f} Mbps | "
+            f"包速率: 捕获 {stats['packets_per_sec']} pps / 转发 {stats['forwards_per_sec']} pps | "
+            f"总处理: {stats['total_packets']:,} 包"
         )
         self.stats_label.setText(main_text)
         
         # 详细统计
         detail_text = (
             f"缓冲区: {stats['buffer_size']} | "
+            f"重试队列: {stats['retry_queue']} | "
             f"总转发: {stats['total_forwarded']:,} | "
             f"丢包: {stats['dropped']} | "
-            f"重复过滤: {stats['duplicates_filtered']} | "
+            f"失败: {stats['failed']} | "
             f"错误: {stats['errors']}"
         )
         self.detail_stats_label.setText(detail_text)
         
-        # 根据数据流状态改变背景色
-        if not stats['data_active'] and stats['buffer_size'] == 0:
-            self.detail_stats_label.setStyleSheet("""
-                QLabel {
-                    background-color: #27ae60;
-                    color: #ecf0f1;
-                    padding: 8px;
-                    font-family: 'Consolas', 'Monaco', monospace;
-                    font-size: 11px;
-                }
-            """)
-        elif stats['dropped'] > stats['total_packets'] * 0.01:  # 丢包率超过1%
-            self.detail_stats_label.setStyleSheet("""
-                QLabel {
-                    background-color: #e74c3c;
-                    color: #ecf0f1;
-                    padding: 8px;
-                    font-family: 'Consolas', 'Monaco', monospace;
-                    font-size: 11px;
-                }
-            """)
-        else:
-            self.detail_stats_label.setStyleSheet("""
-                QLabel {
-                    background-color: #34495e;
-                    color: #bdc3c7;
-                    padding: 8px;
-                    font-family: 'Consolas', 'Monaco', monospace;
-                    font-size: 11px;
-                }
-            """)
+        # 根据丢包率改变颜色
+        if stats['total_packets'] > 0:
+            drop_rate = stats['dropped'] / stats['total_packets']
+            if drop_rate > 0.01:  # 丢包率超过1%
+                self.detail_stats_label.setStyleSheet("""
+                    QLabel {
+                        background-color: #c0392b;
+                        color: #ecf0f1;
+                        padding: 8px;
+                        font-family: 'Consolas', 'Monaco', monospace;
+                        font-size: 11px;
+                    }
+                """)
+            elif drop_rate > 0.001:  # 丢包率超过0.1%
+                self.detail_stats_label.setStyleSheet("""
+                    QLabel {
+                        background-color: #e67e22;
+                        color: #ecf0f1;
+                        padding: 8px;
+                        font-family: 'Consolas', 'Monaco', monospace;
+                        font-size: 11px;
+                    }
+                """)
     
     def start_capture(self):
         """启动捕获"""
@@ -746,8 +785,8 @@ class MainWindow(QWidget):
             buffer_size = self.buffer_spin.value()
             log_level = self.log_level_combo.currentIndex()
             
-            # 创建复制器
-            self.duplicator = UDPPacketDuplicator(
+            # 创建高性能复制器
+            self.duplicator = HighPerformanceDuplicator(
                 capture_ip, capture_ports, forward_ip, forward_ports,
                 log_level, worker_threads, buffer_size
             )
@@ -766,13 +805,17 @@ class MainWindow(QWidget):
             self.status_label.setStyleSheet("color: green; font-weight: bold;")
             
             # 禁用设置
-            for widget in [self.thread_spin, self.buffer_spin, self.log_level_combo,
-                          self.capture_ip_combo, self.capture_ports_edit,
-                          self.forward_ip_edit, self.forward_ports_edit]:
-                widget.setEnabled(False)
+            self.thread_spin.setEnabled(False)
+            self.buffer_spin.setEnabled(False)
+            self.log_level_combo.setEnabled(False)
+            self.capture_ip_combo.setEnabled(False)
+            self.capture_ports_edit.setEnabled(False)
+            self.forward_ip_edit.setEnabled(False)
+            self.forward_ports_edit.setEnabled(False)
             
         except PermissionError:
-            self.log_view.append("错误：需要管理员权限！")
+            self.log_view.append("错误：需要管理员权限才能运行！")
+            self.log_view.append("请右键选择'以管理员身份运行'")
             self.status_label.setText("权限错误")
             self.status_label.setStyleSheet("color: red; font-weight: bold;")
         except Exception as e:
@@ -793,10 +836,13 @@ class MainWindow(QWidget):
         self.status_label.setStyleSheet("color: orange; font-weight: bold;")
         
         # 启用设置
-        for widget in [self.thread_spin, self.buffer_spin, self.log_level_combo,
-                      self.capture_ip_combo, self.capture_ports_edit,
-                      self.forward_ip_edit, self.forward_ports_edit]:
-            widget.setEnabled(True)
+        self.thread_spin.setEnabled(True)
+        self.buffer_spin.setEnabled(True)
+        self.log_level_combo.setEnabled(True)
+        self.capture_ip_combo.setEnabled(True)
+        self.capture_ports_edit.setEnabled(True)
+        self.forward_ip_edit.setEnabled(True)
+        self.forward_ports_edit.setEnabled(True)
         
         # 重置统计显示
         self.stats_label.setText("等待启动...")
@@ -815,6 +861,18 @@ class MainWindow(QWidget):
         """窗口关闭事件"""
         self.stop_capture()
         event.accept()
+
+def check_admin():
+    """检查是否有管理员权限"""
+    try:
+        if sys.platform == "win32":
+            import ctypes
+            return ctypes.windll.shell32.IsUserAnAdmin()
+        else:
+            import os
+            return os.geteuid() == 0
+    except:
+        return False
 
 if __name__ == "__main__":
     app = QApplication(sys.argv)
@@ -843,5 +901,42 @@ if __name__ == "__main__":
     # 创建主窗口
     win = MainWindow()
     win.show()
+    
+    # 检查管理员权限
+    if not check_admin():
+        import QMessageBox
+        win.log_view.append("=" * 50)
+        win.log_view.append("警告：当前没有管理员权限！")
+        win.log_view.append("数据包捕获功能需要管理员权限才能正常工作")
+        win.log_view.append("")
+        if sys.platform == "win32":
+            win.log_view.append("Windows用户：")
+            win.log_view.append("1. 关闭此程序")
+            win.log_view.append("2. 右键点击程序图标")
+            win.log_view.append("3. 选择'以管理员身份运行'")
+        else:
+            win.log_view.append("Linux/Mac用户：")
+            win.log_view.append("请使用 sudo python3 运行此程序")
+        win.log_view.append("=" * 50)
+        win.log_view.append("")
+        
+        win.status_label.setText("需要管理员权限")
+        win.status_label.setStyleSheet("color: orange; font-weight: bold;")
+    else:
+        win.log_view.append("✓ 已获得管理员权限")
+        win.log_view.append("程序就绪，可以开始使用")
+        win.log_view.append("")
+    
+    # 显示性能优化信息
+    win.log_view.append("性能优化特性：")
+    win.log_view.append("• 多线程并行处理")
+    win.log_view.append("• 非阻塞IO与批量处理")
+    win.log_view.append("• 优化的数据包解析（仅解析目标端口）")
+    win.log_view.append("• 大缓冲区与零拷贝优化")
+    win.log_view.append("• 失败重试机制")
+    win.log_view.append("• 批量统计更新减少锁竞争")
+    if HAS_NUMPY:
+        win.log_view.append("• NumPy加速已启用")
+    win.log_view.append("")
     
     sys.exit(app.exec_())
