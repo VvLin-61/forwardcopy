@@ -8,15 +8,8 @@ import collections
 from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor
 from PyQt5.QtWidgets import (QApplication, QWidget, QVBoxLayout, QHBoxLayout,
-    QLabel, QPushButton, QLineEdit, QTextEdit, QComboBox, QCheckBox, QSpinBox, QGroupBox)
+    QLabel, QPushButton, QLineEdit, QTextEdit, QComboBox, QGroupBox)
 from PyQt5.QtCore import pyqtSignal, QObject, QTimer, Qt
-
-# 尝试导入性能优化库
-try:
-    import numpy as np
-    HAS_NUMPY = True
-except ImportError:
-    HAS_NUMPY = False
 
 def get_local_ips():
     """获取本地所有IP地址"""
@@ -86,7 +79,7 @@ class FastPacketParser:
     UDP_HEADER_FMT = struct.Struct('!HHHH')
     
     def __init__(self, target_ports):
-        self.target_ports = set(target_ports)
+        self.target_ports = target_ports  # 使用列表而不是集合，保持端口顺序
         
     def parse_packet(self, raw_packet):
         """快速解析数据包，只处理目标端口"""
@@ -121,6 +114,9 @@ class FastPacketParser:
             src_port = udp_header[0]
             udp_length = udp_header[2]
             
+            # 记录捕获的端口号，用于后续转发映射
+            original_port = dst_port
+            
             # 提取UDP数据
             udp_data_start = iph_length + 8
             udp_data_end = udp_data_start + udp_length - 8
@@ -133,6 +129,7 @@ class FastPacketParser:
             return {
                 'src_port': src_port,
                 'dst_port': dst_port,
+                'original_port': original_port,  # 添加原始捕获端口
                 'data': udp_data,
                 'length': len(udp_data)
             }
@@ -145,12 +142,16 @@ class HighPerformanceDuplicator(QObject):
     stats_signal = pyqtSignal(dict)
     
     def __init__(self, capture_ip, capture_ports, forward_ip, forward_ports, 
-                 log_level=1, worker_threads=4, buffer_size=10000):
+                 log_level=1, worker_threads=16, buffer_size=100000):
         super().__init__()
         self.capture_ip = capture_ip
-        self.capture_ports = set(capture_ports)
+        self.capture_ports = capture_ports  # 改为列表而不是集合
         self.forward_ip = forward_ip
         self.forward_ports = forward_ports
+        # 创建端口映射关系
+        if len(self.capture_ports) != len(self.forward_ports):
+            raise ValueError("捕获端口数量必须与转发端口数量相同")
+        self.port_mapping = dict(zip(self.capture_ports, self.forward_ports))
         self.log_level = log_level
         self.worker_threads = worker_threads
         self.buffer_size = buffer_size
@@ -343,31 +344,27 @@ class HighPerformanceDuplicator(QObject):
                     continue
                 
                 for packet_info in packets:
-                    success_count = 0
-                    fail_count = 0
+                    # 根据原始端口找到对应的转发端口
+                    original_port = packet_info['original_port']
+                    forward_port = self.port_mapping.get(original_port)
                     
-                    # 转发到所有目标端口
-                    for forward_port in self.forward_ports:
+                    if forward_port is not None:
                         try:
                             forward_sock.sendto(
                                 packet_info['data'],
                                 (self.forward_ip, forward_port)
                             )
-                            success_count += 1
+                            local_stats['forwarded'] += 1
                         except Exception as e:
-                            fail_count += 1
+                            local_stats['failed'] += 1
                             # 放入重试队列
                             if self.retry_queue.qsize() < 900:
                                 self.retry_queue.put_nowait({
                                     'data': packet_info['data'],
                                     'port': forward_port,
+                                    'original_port': original_port,
                                     'retries': 0
                                 })
-                    
-                    if success_count > 0:
-                        local_stats['forwarded'] += success_count
-                    if fail_count > 0:
-                        local_stats['failed'] += fail_count
                 
                 # 定期更新统计
                 if local_stats['forwarded'] + local_stats['failed'] >= stat_update_interval:
@@ -490,7 +487,6 @@ class HighPerformanceDuplicator(QObject):
             'failed_forwards': 0
         }
         
-        self.log(f"启动高性能模式: {self.worker_threads}个工作线程, 缓冲区{self.buffer_size}", 1)
         self.log(f"捕获 {self.capture_ip} 端口 {self.capture_ports}", 1)
         self.log(f"转发到 {self.forward_ip} 端口 {self.forward_ports}", 1)
         
@@ -517,7 +513,13 @@ class HighPerformanceDuplicator(QObject):
         
         # 等待线程池关闭
         if hasattr(self, 'executor'):
-            self.executor.shutdown(wait=True, timeout=2)
+            try:
+                # Python 3.9+ 使用 timeout 参数
+                self.executor.shutdown(wait=True, timeout=2)
+            except TypeError:
+                # 旧版本 Python 不支持 timeout 参数
+                self.executor.shutdown(wait=True)
+            self.executor = None
         
         # 清理资源
         self.packet_buffer = PacketBuffer(max_size=self.buffer_size)
@@ -537,7 +539,7 @@ class HighPerformanceDuplicator(QObject):
 class MainWindow(QWidget):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("高性能UDP数据包复制转发器 v3.0")
+        self.setWindowTitle("UDP数据包复制转发器")
         self.resize(1000, 700)
         self.duplicator = None
         self.init_ui()
@@ -546,32 +548,9 @@ class MainWindow(QWidget):
     def init_ui(self):
         layout = QVBoxLayout()
         
-        # 性能设置组
-        perf_group = QGroupBox("性能设置")
-        perf_layout = QHBoxLayout()
-        
-        perf_layout.addWidget(QLabel("工作线程数:"))
-        self.thread_spin = QSpinBox()
-        self.thread_spin.setRange(1, 16)
-        self.thread_spin.setValue(4)
-        perf_layout.addWidget(self.thread_spin)
-        
-        perf_layout.addWidget(QLabel("缓冲区大小:"))
-        self.buffer_spin = QSpinBox()
-        self.buffer_spin.setRange(1000, 100000)
-        self.buffer_spin.setSingleStep(1000)
-        self.buffer_spin.setValue(10000)
-        perf_layout.addWidget(self.buffer_spin)
-        
-        perf_layout.addWidget(QLabel("日志级别:"))
-        self.log_level_combo = QComboBox()
-        self.log_level_combo.addItems(["无日志", "仅统计", "详细日志"])
-        self.log_level_combo.setCurrentIndex(1)
-        perf_layout.addWidget(self.log_level_combo)
-        
-        perf_layout.addStretch()
-        perf_group.setLayout(perf_layout)
-        layout.addWidget(perf_group)
+        # 性能参数优化配置
+        self.max_threads = 6  # 4-6个转发线程
+        self.max_buffer_size = 15000  # 优化后的缓冲区大小
         
         # 捕获设置组
         capture_group = QGroupBox("捕获设置")
@@ -618,9 +597,25 @@ class MainWindow(QWidget):
         self.stop_btn.setEnabled(False)
         self.clear_btn = QPushButton("清空日志")
         
+        # 日志级别选择
+        self.log_level_combo = QComboBox()
+        self.log_level_combo.addItems(["无日志", "仅统计", "详细日志"])
+        self.log_level_combo.setCurrentIndex(1)
+        self.log_level_combo.setStyleSheet("""
+            QComboBox {
+                padding: 5px;
+                border: 1px solid #bdc3c7;
+                border-radius: 4px;
+                min-width: 100px;
+            }
+        """)
+        
         btn_layout.addWidget(self.start_btn)
         btn_layout.addWidget(self.stop_btn)
         btn_layout.addWidget(self.clear_btn)
+        btn_layout.addSpacing(20)  # 添加间距
+        btn_layout.addWidget(QLabel("日志级别:"))
+        btn_layout.addWidget(self.log_level_combo)
         btn_layout.addStretch()
         layout.addLayout(btn_layout)
         
@@ -661,7 +656,7 @@ class MainWindow(QWidget):
         
         self.log_view = QTextEdit()
         self.log_view.setReadOnly(True)
-        self.log_view.setMaximumBlockCount(200)
+        # QTextEdit不支持setMaximumBlockCount，所以我们需要手动管理日志行数
         self.log_view.setStyleSheet("""
             QTextEdit {
                 background-color: #1e1e1e;
@@ -686,7 +681,7 @@ class MainWindow(QWidget):
         status_layout.addWidget(self.status_label)
         status_layout.addStretch()
         status_layout.addWidget(self.time_label)
-        status_layout.addWidget(QLabel("高性能UDP转发器 v3.0"))
+        status_layout.addWidget(QLabel("UDP转发器"))
         layout.addLayout(status_layout)
         
         self.setLayout(layout)
@@ -780,15 +775,13 @@ class MainWindow(QWidget):
                 self.log_view.append("错误：请检查参数设置")
                 return
             
-            # 获取性能参数
-            worker_threads = self.thread_spin.value()
-            buffer_size = self.buffer_spin.value()
+            # 使用最大性能参数
             log_level = self.log_level_combo.currentIndex()
             
             # 创建高性能复制器
             self.duplicator = HighPerformanceDuplicator(
                 capture_ip, capture_ports, forward_ip, forward_ports,
-                log_level, worker_threads, buffer_size
+                log_level, self.max_threads, self.max_buffer_size
             )
             
             # 连接信号
@@ -805,8 +798,6 @@ class MainWindow(QWidget):
             self.status_label.setStyleSheet("color: green; font-weight: bold;")
             
             # 禁用设置
-            self.thread_spin.setEnabled(False)
-            self.buffer_spin.setEnabled(False)
             self.log_level_combo.setEnabled(False)
             self.capture_ip_combo.setEnabled(False)
             self.capture_ports_edit.setEnabled(False)
@@ -825,37 +816,48 @@ class MainWindow(QWidget):
     
     def stop_capture(self):
         """停止捕获"""
-        if self.duplicator:
-            self.duplicator.stop()
-            self.duplicator = None
-        
-        # 更新UI
-        self.start_btn.setEnabled(True)
-        self.stop_btn.setEnabled(False)
-        self.status_label.setText("已停止")
-        self.status_label.setStyleSheet("color: orange; font-weight: bold;")
-        
-        # 启用设置
-        self.thread_spin.setEnabled(True)
-        self.buffer_spin.setEnabled(True)
-        self.log_level_combo.setEnabled(True)
-        self.capture_ip_combo.setEnabled(True)
-        self.capture_ports_edit.setEnabled(True)
-        self.forward_ip_edit.setEnabled(True)
-        self.forward_ports_edit.setEnabled(True)
-        
-        # 重置统计显示
-        self.stats_label.setText("等待启动...")
-        self.detail_stats_label.setText("")
-        self.detail_stats_label.setStyleSheet("""
-            QLabel {
-                background-color: #34495e;
-                color: #bdc3c7;
-                padding: 8px;
-                font-family: 'Consolas', 'Monaco', monospace;
-                font-size: 11px;
-            }
-        """)
+        try:
+            # 首先更新UI状态
+            self.start_btn.setEnabled(False)  # 暂时禁用，防止重复点击
+            self.stop_btn.setEnabled(False)
+            self.status_label.setText("正在停止...")
+            self.status_label.setStyleSheet("color: orange; font-weight: bold;")
+            
+            # 停止duplicator
+            if self.duplicator:
+                try:
+                    self.duplicator.stop()
+                finally:
+                    self.duplicator = None
+            
+            # 更新UI
+            self.start_btn.setEnabled(True)
+            self.status_label.setText("已停止")
+            
+            # 启用设置
+            self.log_level_combo.setEnabled(True)
+            self.capture_ip_combo.setEnabled(True)
+            self.capture_ports_edit.setEnabled(True)
+            self.forward_ip_edit.setEnabled(True)
+            self.forward_ports_edit.setEnabled(True)
+            
+            # 重置统计显示
+            self.stats_label.setText("等待启动...")
+            self.detail_stats_label.setText("")
+            self.detail_stats_label.setStyleSheet("""
+                QLabel {
+                    background-color: #34495e;
+                    color: #bdc3c7;
+                    padding: 8px;
+                    font-family: 'Consolas', 'Monaco', monospace;
+                    font-size: 11px;
+                }
+            """)
+            
+        except Exception as e:
+            self.log_view.append(f"停止时发生错误: {e}")
+            self.status_label.setText("停止异常")
+            self.status_label.setStyleSheet("color: red; font-weight: bold;")
     
     def closeEvent(self, event):
         """窗口关闭事件"""
@@ -904,7 +906,7 @@ if __name__ == "__main__":
     
     # 检查管理员权限
     if not check_admin():
-        import QMessageBox
+        from PyQt5.QtWidgets import QMessageBox
         win.log_view.append("=" * 50)
         win.log_view.append("警告：当前没有管理员权限！")
         win.log_view.append("数据包捕获功能需要管理员权限才能正常工作")
@@ -926,17 +928,6 @@ if __name__ == "__main__":
         win.log_view.append("✓ 已获得管理员权限")
         win.log_view.append("程序就绪，可以开始使用")
         win.log_view.append("")
-    
-    # 显示性能优化信息
-    win.log_view.append("性能优化特性：")
-    win.log_view.append("• 多线程并行处理")
-    win.log_view.append("• 非阻塞IO与批量处理")
-    win.log_view.append("• 优化的数据包解析（仅解析目标端口）")
-    win.log_view.append("• 大缓冲区与零拷贝优化")
-    win.log_view.append("• 失败重试机制")
-    win.log_view.append("• 批量统计更新减少锁竞争")
-    if HAS_NUMPY:
-        win.log_view.append("• NumPy加速已启用")
     win.log_view.append("")
     
     sys.exit(app.exec_())
